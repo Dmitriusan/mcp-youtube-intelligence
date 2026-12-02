@@ -3841,7 +3841,7 @@ describe("analyzeChannel (note says when topics_structured is incomplete)", () =
     expect(result.note).toContain("2 semantic topics (topics_structured) via Gemini");
     expect(result.note).toContain("Gemini gave no result for 2 of the 4 transcript(s), so topics_structured is incomplete");
     expect(result.note).toContain("last cause: Gemini returned no content for video vid004 (SAFETY)");
-    expect(result.note).not.toContain("not asked");
+    expect(result.note).not.toContain("not sent");
   });
 
   it("adds nothing when every transcript got a result", async () => {
@@ -3855,7 +3855,7 @@ describe("analyzeChannel (note says when topics_structured is incomplete)", () =
     );
   });
 
-  it("says Gemini was not asked about the rest when repeated failures stopped the run", async () => {
+  it("says the remaining videos were not sent to Gemini when repeated failures stopped the run", async () => {
     const mockFetch = mockFetchUpToGemini(8);
     mockFetch.mockResolvedValueOnce(answer("One")).mockResolvedValue(refused429);
 
@@ -3864,7 +3864,7 @@ describe("analyzeChannel (note says when topics_structured is incomplete)", () =
     expect(result.topics_structured).toHaveLength(1);
     expect(result.note).toContain("Gemini gave no result for 7 of the 8 transcript(s), so topics_structured is incomplete");
     expect(result.note).toContain("last cause: Gemini API error 429: Resource exhausted");
-    expect(result.note).toContain("Gemini was not asked about the remaining videos after repeated failures");
+    expect(result.note).toContain("Gemini API error 429: Resource exhausted; the remaining videos were not sent to Gemini).");
     expect(result.note).not.toContain("\n");
   });
 
@@ -3877,6 +3877,246 @@ describe("analyzeChannel (note says when topics_structured is incomplete)", () =
     expect(result.topics_structured).toEqual([]);
     expect(result.note).toContain("keyword topics only (Gemini extraction failed — Gemini API error 429: Resource exhausted)");
     expect(result.note).not.toContain("incomplete");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Gemini daily quota — a per-day 429 is not retried and ends the run
+// ---------------------------------------------------------------------------
+
+// The message is the real free-tier text (Corp gemini runner archives, 2026-11-16/17); the details follow the
+// real body read on 2026-08-17 (QuotaFailure with a PerDay quotaId, and a generic short RetryInfo).
+const DAILY_QUOTA_MESSAGE =
+  "You exceeded your current quota, please check your plan and billing details. " +
+  "For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. " +
+  "To monitor your current usage, head to: https://ai.dev/rate-limit. \n" +
+  "* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, " +
+  "limit: 20, model: gemini-2.5-flash, description: Generate content requests per day limit " +
+  "exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\n" +
+  "Please retry in 1h44m30.83s.";
+
+function quotaBody(message: string, quotaId?: string): string {
+  const details: unknown[] = [];
+  if (quotaId) {
+    details.push({
+      "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+      violations: [{
+        quotaMetric: "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+        quotaId,
+        quotaDimensions: { location: "global", model: "gemini-2.5-flash" },
+        quotaValue: quotaId.includes("PerDay") ? "20" : "10",
+      }],
+    });
+  }
+  details.push({ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "11s" });
+  return JSON.stringify({ error: { code: 429, message, status: "RESOURCE_EXHAUSTED", details } }, null, 2);
+}
+
+// A real Response body can be read only once ("Body is unusable" on a second read), so this one is too.
+const dailyRefusal = (body = quotaBody(DAILY_QUOTA_MESSAGE, "GenerateRequestsPerDayPerProjectPerModel-FreeTier")) => {
+  let read = false;
+  return {
+    ok: false,
+    status: 429,
+    text: async () => {
+      if (read) throw new TypeError("Body is unusable: Body has already been read");
+      read = true;
+      return body;
+    },
+  };
+};
+// Constructed by analogy (no per-minute body is on file): the per-minute free-tier bucket.
+const perMinuteRefusal = () => ({
+  ok: false,
+  status: 429,
+  text: async () =>
+    quotaBody(
+      "You exceeded your current quota. * Quota exceeded for metric: generativelanguage.googleapis.com/" +
+        "generate_content_free_tier_requests, limit: 10, model: gemini-2.5-flash, description: Generate content " +
+        "requests per minute limit exceeded on Free Tier.\nPlease retry in 12.5s.",
+      "GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+    ),
+});
+
+const DAILY_CAUSE =
+  "Gemini API error 429: daily request quota exhausted (20 requests a day for gemini-2.5-flash), retry in 1h44m30s";
+
+describe("extractTopicsWithLLM (daily quota)", () => {
+  const videos = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      videoDetails: { videoId: `vid${String(i + 1).padStart(3, "0")}` },
+      transcript: [{ text: `content about topic number ${i + 1}` }],
+    }));
+  const answer = (theme: string) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      candidates: [{ content: { parts: [{ text: JSON.stringify({ theme, entities: [], tags: ["x"] }) }] } }],
+    }),
+  });
+
+  beforeEach(() => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("sends nothing more after a per-day 429: no retry, no further videos", async () => {
+    const mockFetch = vi.fn().mockImplementation(async () => dailyRefusal());
+    vi.stubGlobal("fetch", mockFetch);
+
+    await expect(extractTopicsWithLLM(videos(10), "test-key")).rejects.toThrow(DAILY_CAUSE);
+    // Was 6: the first video, its retry, then two more videos and their retries before the outage limit.
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the results it already had and reports the stop", async () => {
+    const mockFetch = vi.fn()
+      .mockResolvedValueOnce(answer("First"))
+      .mockResolvedValueOnce(answer("Second"))
+      .mockImplementation(async () => dailyRefusal());
+    vi.stubGlobal("fetch", mockFetch);
+    const report: GeminiRunReport = { skipped: 0, stoppedEarly: false };
+
+    const result = await extractTopicsWithLLM(videos(10), "test-key", report);
+
+    expect(result.map((r) => r.theme)).toEqual(["First", "Second"]);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(report).toEqual({ skipped: 8, lastError: DAILY_CAUSE, stoppedEarly: true });
+  });
+
+  it("still retries a per-minute 429 once", async () => {
+    const mockFetch = vi.fn().mockResolvedValueOnce(perMinuteRefusal()).mockResolvedValueOnce(answer("Recovered"));
+    vi.stubGlobal("fetch", mockFetch);
+
+    const result = await extractTopicsWithLLM(videos(1), "test-key");
+
+    expect(result.map((r) => r.theme)).toEqual(["Recovered"]);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops when the retry of a per-minute 429 meets the daily quota", async () => {
+    const mockFetch = vi.fn().mockResolvedValueOnce(perMinuteRefusal()).mockImplementation(async () => dailyRefusal());
+    vi.stubGlobal("fetch", mockFetch);
+
+    await expect(extractTopicsWithLLM(videos(5), "test-key")).rejects.toThrow(DAILY_CAUSE);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("recognises the daily quota from the message alone when the body has no QuotaFailure detail", async () => {
+    const mockFetch = vi.fn().mockImplementation(async () => dailyRefusal(quotaBody(DAILY_QUOTA_MESSAGE)));
+    vi.stubGlobal("fetch", mockFetch);
+
+    await expect(extractTopicsWithLLM(videos(3), "test-key")).rejects.toThrow(DAILY_CAUSE);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("says when the quota resets if the body names no wait and no limit", async () => {
+    const body = quotaBody("Quota exceeded.", "GenerateRequestsPerDayPerProjectPerModel");
+    const noLimit = JSON.parse(body);
+    delete noLimit.error.details[0].violations[0].quotaValue;
+    delete noLimit.error.details[0].violations[0].quotaDimensions;
+    const mockFetch = vi.fn().mockImplementation(async () => dailyRefusal(JSON.stringify(noLimit)));
+    vi.stubGlobal("fetch", mockFetch);
+
+    await expect(extractTopicsWithLLM(videos(2), "test-key")).rejects.toThrow(
+      /^Gemini API error 429: daily request quota exhausted, it resets at midnight Pacific time$/,
+    );
+  });
+
+  it("leaves a 429 that names no quota to the old retry and outage limit", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: false, status: 429, text: async () => "Resource exhausted" });
+    vi.stubGlobal("fetch", mockFetch);
+
+    await expect(extractTopicsWithLLM(videos(5), "test-key")).rejects.toThrow("Gemini API error 429: Resource exhausted");
+    expect(mockFetch).toHaveBeenCalledTimes(6);
+  });
+
+  it("does not treat a 503 body that mentions a daily quota as a daily quota", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: false, status: 503, text: async () => quotaBody(DAILY_QUOTA_MESSAGE) });
+    vi.stubGlobal("fetch", mockFetch);
+
+    await expect(extractTopicsWithLLM(videos(2), "test-key")).rejects.toThrow(/^Gemini API error 503: You exceeded/);
+    // Both videos and both retries: a 5xx is an outage, never the daily-quota stop.
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe("analyzeChannel (note on an exhausted Gemini daily quota)", () => {
+  beforeEach(() => {
+    process.env["APIFY_TOKEN"] = "test-apify-token";
+    process.env["YOUTUBE_API_KEY"] = "test-yt-key";
+    process.env["GEMINI_API_KEY"] = "test-gemini-key";
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    delete process.env["APIFY_TOKEN"];
+    delete process.env["YOUTUBE_API_KEY"];
+    delete process.env["GEMINI_API_KEY"];
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  function mockFetchUpToGemini(count: number) {
+    const ids = Array.from({ length: count }, (_, i) => `vid${String(i + 1).padStart(3, "0")}`);
+    const mockFetch = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          items: [{
+            id: "UCtest1234567890ABCDE12",
+            snippet: { title: "Tech Channel" },
+            contentDetails: { relatedPlaylists: { uploads: "UUtest1234567890ABCDE12" } },
+          }],
+        }),
+      })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ items: ids.map((videoId) => ({ contentDetails: { videoId } })) }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ data: { id: "run-001", defaultDatasetId: "ds-001", status: "RUNNING" } }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ data: { id: "run-001", defaultDatasetId: "ds-001", status: "SUCCEEDED" } }) })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ids.map((videoId) => ({ videoDetails: { videoId }, transcript: [{ text: "javascript typescript programming" }] })),
+      });
+    vi.stubGlobal("fetch", mockFetch);
+    return mockFetch;
+  }
+
+  async function runAnalyze(maxVideos: number) {
+    vi.useFakeTimers();
+    const resultPromise = analyzeChannel("@techchannel", maxVideos);
+    await vi.runAllTimersAsync();
+    return resultPromise;
+  }
+
+  it("names the quota and when to retry, where the raw message used to be cut before either", async () => {
+    const mockFetch = mockFetchUpToGemini(6);
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify({ theme: "One", entities: [], tags: [] }) }] } }] }),
+      })
+      .mockImplementation(async () => dailyRefusal());
+
+    const result = await runAnalyze(6);
+
+    expect(result.topics_structured).toHaveLength(1);
+    expect(result.note).toContain(
+      `Gemini gave no result for 5 of the 6 transcript(s), so topics_structured is incomplete (last cause: ${DAILY_CAUSE}; the remaining videos were not sent to Gemini).`,
+    );
+    expect(mockFetch).toHaveBeenCalledTimes(7);
+  });
+
+  it("names them in the whole-run failure wording too", async () => {
+    const mockFetch = mockFetchUpToGemini(3);
+    mockFetch.mockImplementation(async () => dailyRefusal());
+
+    const result = await runAnalyze(3);
+
+    expect(result.note).toContain(`keyword topics only (Gemini extraction failed — ${DAILY_CAUSE}).`);
   });
 });
 

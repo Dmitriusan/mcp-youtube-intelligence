@@ -642,6 +642,41 @@ function parseGoogleError(body: string): { message: string; reason?: string } {
   return { message: body.trim() };
 }
 
+// A 429 for a per-day quota, as one short cause, or undefined for any other 429 (a per-minute limit, which
+// clears in seconds and is worth the retry). The free tier allows gemini-2.5-flash 20 requests a day, so a
+// 50-video run on a free key ends in these. Such a quota lifts at midnight Pacific, hours away: retrying the
+// call or asking about the next video only spends requests on refusals. The raw message is ~450 characters of
+// links with the useful part ("Please retry in 1h44m30.83s.") last, where the note's length cap cut it off.
+// Real shape (2026-08-17): error.details[] holds a google.rpc.QuotaFailure whose violations carry
+// quotaId "GenerateRequestsPerDayPerProjectPerModel-FreeTier", quotaValue "20" and quotaDimensions.model; its
+// google.rpc.RetryInfo said 11-55 s, a generic hint, so the wait is read from the message instead.
+function describeDailyQuota(body: string): string | undefined {
+  let message = "";
+  const violations: Array<{ quotaId?: unknown; quotaValue?: unknown; quotaDimensions?: { model?: unknown } }> = [];
+  try {
+    const error = (JSON.parse(body) as { error?: { message?: unknown; details?: unknown } } | null)?.error;
+    if (typeof error?.message === "string") message = error.message;
+    for (const detail of Array.isArray(error?.details) ? (error.details as Array<Record<string, unknown>>) : []) {
+      if (String(detail?.["@type"] ?? "").endsWith("google.rpc.QuotaFailure") && Array.isArray(detail["violations"])) {
+        violations.push(...(detail["violations"] as typeof violations));
+      }
+    }
+  } catch {
+    message = body;
+  }
+  const daily = violations.find((v) => typeof v?.quotaId === "string" && /PerDay/i.test(v.quotaId));
+  if (!daily && !/\bper day\b/i.test(message)) return undefined;
+
+  const limit = (typeof daily?.quotaValue === "string" && daily.quotaValue) || message.match(/\blimit:\s*(\d+)/i)?.[1];
+  const model =
+    (typeof daily?.quotaDimensions?.model === "string" && daily.quotaDimensions.model) ||
+    message.match(/\bmodel:\s*([\w.-]+)/i)?.[1];
+  const wait = message.match(/retry in\s+(\d[\dhms.]*[hms])/i)?.[1]?.replace(/(\d+)\.\d+s$/, "$1s");
+  const quota = limit ? `${limit} requests a day${model ? ` for ${model}` : ""}` : model ? `for ${model}` : "";
+  return `Gemini API error 429: daily request quota exhausted${quota ? ` (${quota})` : ""}` +
+    (wait ? `, retry in ${wait}` : ", it resets at midnight Pacific time");
+}
+
 // The caption text of one Apify item: its `transcript` is an array of {text} snippets or a plain string.
 function transcriptText(item: unknown): string {
   const snippets = (item as Record<string, unknown>)["transcript"];
@@ -738,12 +773,22 @@ ${truncated}`;
           "Gemini API",
         );
       let resp: Response;
+      // The body of a 429 already read to decide whether to retry it (a body can be read only once).
+      let refusalBody: string | undefined;
       try {
         resp = await askGemini();
-        // Retry once on transient failures: 5xx (Gemini 503 overloaded is common) or 429
-        // (rate limit) — both are worth a single backoff-free retry rather than discarding
-        // this video's topics outright.
-        if (!resp.ok && (resp.status >= 500 || resp.status === 429)) resp = await askGemini();
+        // Retry once on transient failures: 5xx (Gemini 503 overloaded is common) or a
+        // per-minute 429 — both are worth a single backoff-free retry rather than discarding
+        // this video's topics outright. A per-day 429 is not transient: no retry.
+        if (resp.status === 429) {
+          refusalBody = await resp.text().catch(() => "");
+          if (!describeDailyQuota(refusalBody)) {
+            refusalBody = undefined;
+            resp = await askGemini();
+          }
+        } else if (!resp.ok && resp.status >= 500) {
+          resp = await askGemini();
+        }
       } catch (err) {
         // No answer at all (timeout, connection failure): counts toward the outage limit.
         consecutiveOutages++;
@@ -755,7 +800,16 @@ ${truncated}`;
       consecutiveOutages = !resp.ok && (resp.status >= 500 || resp.status === 429) ? consecutiveOutages + 1 : 0;
 
       if (!resp.ok) {
-        const { message, reason } = parseGoogleError(await resp.text());
+        const errorBody = refusalBody ?? await resp.text();
+        const dailyQuota = resp.status === 429 ? describeDailyQuota(errorBody) : undefined;
+        if (dailyQuota) {
+          // Like a bad key, an exhausted daily quota refuses every remaining video the same way.
+          lastRequestError = dailyQuota;
+          console.warn(`[analyze_channel] ${dailyQuota}, skipping the remaining videos`);
+          stoppedEarly = true;
+          break;
+        }
+        const { message, reason } = parseGoogleError(errorBody);
         const failure = `Gemini API error ${resp.status}: ${message}`;
         // Google reports a bad or expired key as HTTP 400 with reason API_KEY_INVALID, not as
         // 401/403, so the status alone missed the commonest credential failure.
@@ -975,7 +1029,7 @@ export async function analyzeChannel(
     geminiUsed && geminiReport.skipped > 0
       ? ` Gemini gave no result for ${geminiReport.skipped} of the ${geminiReport.skipped + topics_structured.length} transcript(s), so topics_structured is incomplete` +
         (geminiReport.lastError
-          ? ` (last cause: ${geminiReport.lastError}${geminiReport.stoppedEarly ? "; Gemini was not asked about the remaining videos after repeated failures" : ""}).`
+          ? ` (last cause: ${geminiReport.lastError}${geminiReport.stoppedEarly ? "; the remaining videos were not sent to Gemini" : ""}).`
           : ".")
       : "";
 
