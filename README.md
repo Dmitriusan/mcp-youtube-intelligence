@@ -78,9 +78,15 @@ channel_url: YouTube channel URL or @handle. Accepts:
                  non-ASCII handle copied from a browser address bar is decoded)
                - /channel/UC... URL
                - bare 24-character UC... channel ID
-               - legacy /c/name or /user/name URL
+               - legacy /user/name URL (looked up exactly by its username)
+               - legacy /c/name URL (found by YouTube search, which takes the
+                 first matching channel; prefer @handle when you know it)
 max_videos:  Number of recent videos to analyze (default: 5, max: 50)
 ```
+
+Each run spends 2 units of the YouTube Data API's daily quota (10,000 by default) on the channel and its
+video list. A /c/ URL adds 100 for the search; a /user/ name the username lookup does not know falls back to
+that search too.
 
 Returns a JSON object:
 

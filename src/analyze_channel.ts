@@ -170,7 +170,9 @@ export interface AnalyzeChannelResult {
 }
 
 export interface ParsedChannel {
-  type: "handle" | "channel_id" | "custom_url";
+  // "username" is a legacy /user/NAME URL, which the channels API looks up exactly; "custom_url" is a /c/NAME URL,
+  // which it cannot look up at all, so that one goes through search.
+  type: "handle" | "channel_id" | "username" | "custom_url";
   value: string;
 }
 
@@ -262,10 +264,10 @@ export function parseChannelInput(input: string): ParsedChannel {
   if (/^UC[\w-]{22}$/.test(trimmed)) return { type: "channel_id", value: trimmed };
 
   // Legacy /c/name or /user/name URL (the name can be non-ASCII and percent-encoded too)
-  const customSegment = trimmed.match(/youtube\.com\/(?:c|user)\/([^/?#\s]+)/);
+  const customSegment = trimmed.match(/youtube\.com\/(c|user)\/([^/?#\s]+)/);
   if (customSegment) {
-    const custom = safeDecode(customSegment[1]).match(CUSTOM_NAME_PREFIX);
-    if (custom) return { type: "custom_url", value: custom[0] };
+    const custom = safeDecode(customSegment[2]).match(CUSTOM_NAME_PREFIX);
+    if (custom) return { type: customSegment[1] === "user" ? "username" : "custom_url", value: custom[0] };
   }
 
   throw new Error(
@@ -283,6 +285,39 @@ interface YtApiResponse {
   error?: { message: string };
 }
 
+// The lookup for a legacy name the channels API cannot resolve: search, 100 quota units, first channel result.
+async function resolveBySearch(name: string, input: string, apiKey: string): Promise<ChannelResolution> {
+  const searchUrl = `${YT_API_BASE}/search?part=snippet&type=channel&q=${encodeURIComponent(name)}&maxResults=1&key=${apiKey}`;
+  // Same one-shot tolerance as the channels-API lookup in resolveChannel: a thrown rejection
+  // is as transient as a 5xx, and this path previously had neither — leaving the
+  // most quota-expensive of the call sites the least tolerant of a blip.
+  const fetchSearch = () => fetchWithTimeout(searchUrl, {}, "YouTube search API");
+  let searchResp: Response | undefined;
+  try {
+    searchResp = await fetchSearch();
+  } catch {
+    searchResp = undefined;
+  }
+  if (searchResp === undefined) {
+    searchResp = await fetchSearch();
+  } else if (!searchResp.ok && searchResp.status >= 500) {
+    searchResp = await fetchSearch();
+  }
+  if (!searchResp.ok) throw new Error(`YouTube search API error ${searchResp.status}: ${await readErrorBody(searchResp)}`);
+  const searchData = await parseJsonResponse<YtApiResponse>(searchResp, "YouTube search API");
+  // Same guard as the channels-API path and getRecentVideoIds: Google APIs
+  // sometimes embed a quota/permission failure in a 200 body instead of the HTTP status.
+  // This path costs 100 quota units per call (vs 1 for the others), so it is the most
+  // likely to actually hit that failure mode — without this check it was
+  // misreported as "Channel not found" instead of the real cause.
+  if (searchData.error) throw new Error(`YouTube API: ${searchData.error.message}`);
+  const items = searchData.items ?? [];
+  if (!items.length) throw new Error(`Channel not found for custom URL: ${input}`);
+  const channelId = (items[0]["id"] as Record<string, string> | undefined)?.["channelId"];
+  if (!channelId) throw new Error(`Channel not found for custom URL: ${input} (search result had no channel ID)`);
+  return resolveChannel(channelId, apiKey);
+}
+
 export async function resolveChannel(input: string, apiKey: string): Promise<ChannelResolution> {
   const parsed = parseChannelInput(input);
   let apiUrl: string;
@@ -291,37 +326,11 @@ export async function resolveChannel(input: string, apiKey: string): Promise<Cha
     apiUrl = `${YT_API_BASE}/channels?part=id,contentDetails,snippet&forHandle=${encodeURIComponent(parsed.value)}&key=${apiKey}`;
   } else if (parsed.type === "channel_id") {
     apiUrl = `${YT_API_BASE}/channels?part=id,contentDetails,snippet&id=${encodeURIComponent(parsed.value)}&key=${apiKey}`;
+  } else if (parsed.type === "username") {
+    // An exact lookup for 1 quota unit, where search costs 100 and takes whichever channel ranks first.
+    apiUrl = `${YT_API_BASE}/channels?part=id,contentDetails,snippet&forUsername=${encodeURIComponent(parsed.value)}&key=${apiKey}`;
   } else {
-    // custom_url — fall back to search (costs 100 quota units); rare path
-    const searchUrl = `${YT_API_BASE}/search?part=snippet&type=channel&q=${encodeURIComponent(parsed.value)}&maxResults=1&key=${apiKey}`;
-    // Same one-shot tolerance as the channels-API lookup below: a thrown rejection
-    // is as transient as a 5xx, and this path previously had neither — leaving the
-    // most quota-expensive of the three call sites the least tolerant of a blip.
-    const fetchSearch = () => fetchWithTimeout(searchUrl, {}, "YouTube search API");
-    let searchResp: Response | undefined;
-    try {
-      searchResp = await fetchSearch();
-    } catch {
-      searchResp = undefined;
-    }
-    if (searchResp === undefined) {
-      searchResp = await fetchSearch();
-    } else if (!searchResp.ok && searchResp.status >= 500) {
-      searchResp = await fetchSearch();
-    }
-    if (!searchResp.ok) throw new Error(`YouTube search API error ${searchResp.status}: ${await readErrorBody(searchResp)}`);
-    const searchData = await parseJsonResponse<YtApiResponse>(searchResp, "YouTube search API");
-    // Same guard as the handle/channel_id path below and getRecentVideoIds: Google APIs
-    // sometimes embed a quota/permission failure in a 200 body instead of the HTTP status.
-    // This path costs 100 quota units per call (vs 1 for the others), so it is the most
-    // likely of the three to actually hit that failure mode — without this check it was
-    // misreported as "Channel not found" instead of the real cause.
-    if (searchData.error) throw new Error(`YouTube API: ${searchData.error.message}`);
-    const items = searchData.items ?? [];
-    if (!items.length) throw new Error(`Channel not found for custom URL: ${input}`);
-    const channelId = (items[0]["id"] as Record<string, string> | undefined)?.["channelId"];
-    if (!channelId) throw new Error(`Channel not found for custom URL: ${input} (search result had no channel ID)`);
-    return resolveChannel(channelId, apiKey);
+    return resolveBySearch(parsed.value, input, apiKey);
   }
 
   // Same one-shot tolerance given to the Apify calls below: a thrown rejection
@@ -345,7 +354,11 @@ export async function resolveChannel(input: string, apiKey: string): Promise<Cha
 
   if (data.error) throw new Error(`YouTube API: ${data.error.message}`);
   const items = data.items ?? [];
-  if (!items.length) throw new Error(`Channel not found: ${input}`);
+  if (!items.length) {
+    // forUsername finds only a channel's legacy username: a name it does not know goes to search, as before.
+    if (parsed.type === "username") return resolveBySearch(parsed.value, input, apiKey);
+    throw new Error(`Channel not found: ${input}`);
+  }
 
   const item = items[0];
   const snippet = item["snippet"] as Record<string, string>;

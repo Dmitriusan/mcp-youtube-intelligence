@@ -74,11 +74,12 @@ describe("parseChannelInput", () => {
     });
   });
 
-  it("parses /user/username URL as custom_url", () => {
+  it("parses /user/username URL as username", () => {
     expect(parseChannelInput("https://www.youtube.com/user/fireship")).toEqual({
-      type: "custom_url",
+      type: "username",
       value: "fireship",
     });
+    expect(parseChannelInput("youtube.com/user/schafer5/videos?view=0")).toEqual({ type: "username", value: "schafer5" });
   });
 
   it("parses @handle with period (e.g. @web.dev)", () => {
@@ -1690,16 +1691,92 @@ describe("resolveChannel", () => {
     ).rejects.toThrow(/YouTube search API error 403: Daily quota exceeded/);
   });
 
-  it("throws 'Channel not found' when search returns no results for legacy /user/ URL", async () => {
-    const mockFetch = vi.fn().mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({ items: [] }),
-    });
+  it("throws 'Channel not found' when neither forUsername nor search knows a legacy /user/ name", async () => {
+    // Live 2026-12-02: forUsername for an unknown name answers 200 with pageInfo.totalResults 0 and no items key.
+    const mockFetch = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ kind: "youtube#channelListResponse", pageInfo: { totalResults: 0 } }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ items: [] }) });
     vi.stubGlobal("fetch", mockFetch);
 
     await expect(
       resolveChannel("https://www.youtube.com/user/unknownuser", "test-api-key"),
     ).rejects.toThrow(/Channel not found for custom URL/);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  describe("legacy /user/ URLs", () => {
+    const channelItem = {
+      id: "UCCezIgC97PvUuR4_gbFUs5g",
+      snippet: { title: "Corey Schafer" },
+      contentDetails: { relatedPlaylists: { uploads: "UUCezIgC97PvUuR4_gbFUs5g" } },
+    };
+
+    it("are looked up exactly with forUsername (1 quota unit), not search (100)", async () => {
+      const mockFetch = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => ({ items: [channelItem] }) });
+      vi.stubGlobal("fetch", mockFetch);
+
+      const result = await resolveChannel("https://www.youtube.com/user/schafer5", "test-api-key");
+
+      expect(result).toEqual({
+        channelId: "UCCezIgC97PvUuR4_gbFUs5g",
+        uploadsPlaylistId: "UUCezIgC97PvUuR4_gbFUs5g",
+        title: "Corey Schafer",
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      const url = mockFetch.mock.calls[0][0] as string;
+      expect(url).toContain("/channels?");
+      expect(url).toContain("forUsername=schafer5");
+      expect(url).not.toContain("search?");
+    });
+
+    it("fall back to search when forUsername does not know the name", async () => {
+      const mockFetch = vi.fn()
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ pageInfo: { totalResults: 0 } }) })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ items: [{ id: { channelId: channelItem.id } }] }) })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ items: [channelItem] }) });
+      vi.stubGlobal("fetch", mockFetch);
+
+      const result = await resolveChannel("https://www.youtube.com/user/renamedname", "test-api-key");
+
+      expect(result.channelId).toBe("UCCezIgC97PvUuR4_gbFUs5g");
+      expect(mockFetch).toHaveBeenNthCalledWith(1, expect.stringContaining("forUsername=renamedname"), expect.any(Object));
+      expect(mockFetch).toHaveBeenNthCalledWith(2, expect.stringContaining("search?part=snippet&type=channel&q=renamedname"), expect.any(Object));
+      expect(mockFetch).toHaveBeenNthCalledWith(3, expect.stringContaining(`id=${channelItem.id}`), expect.any(Object));
+    });
+
+    it("get the channels API's one retry on a 5xx", async () => {
+      const mockFetch = vi.fn()
+        .mockResolvedValueOnce({ ok: false, status: 503, text: async () => "Backend Error" })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ items: [channelItem] }) });
+      vi.stubGlobal("fetch", mockFetch);
+
+      const result = await resolveChannel("https://www.youtube.com/user/schafer5", "test-api-key");
+
+      expect(result.title).toBe("Corey Schafer");
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("report an API error in a 200 body instead of searching", async () => {
+      const mockFetch = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => ({ error: { message: "quotaExceeded" } }) });
+      vi.stubGlobal("fetch", mockFetch);
+
+      await expect(resolveChannel("https://www.youtube.com/user/schafer5", "test-api-key")).rejects.toThrow(
+        /YouTube API: quotaExceeded/,
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("leave /c/ URLs on search, which is the only lookup for them", async () => {
+      const mockFetch = vi.fn()
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ items: [{ id: { channelId: channelItem.id } }] }) })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ items: [channelItem] }) });
+      vi.stubGlobal("fetch", mockFetch);
+
+      await resolveChannel("https://www.youtube.com/c/schafer5", "test-api-key");
+
+      expect(mockFetch).toHaveBeenNthCalledWith(1, expect.stringContaining("search?"), expect.any(Object));
+      expect(mockFetch.mock.calls.some(([url]) => String(url).includes("forUsername"))).toBe(false);
+    });
   });
 
   it("retries once on a transient 5xx from the search API custom_url fallback and proceeds when the retry succeeds", async () => {
