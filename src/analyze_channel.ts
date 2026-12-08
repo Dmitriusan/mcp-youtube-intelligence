@@ -702,6 +702,17 @@ function describeDailyQuota(body: string): string | undefined {
     (wait ? `, retry in ${wait}` : ", it resets at midnight Pacific time");
 }
 
+const NAMED_ENTITIES: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+
+// One pass over the HTML entities that turn up in caption text. Anything else stays as written.
+function decodeEntities(text: string): string {
+  return text.replace(/&(#[xX][0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos|nbsp);/g, (entity, name: string) => {
+    if (name[0] !== "#") return NAMED_ENTITIES[name];
+    const code = name[1] === "x" || name[1] === "X" ? parseInt(name.slice(2), 16) : Number(name.slice(1));
+    return code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+  });
+}
+
 // The caption text of one Apify item: its `transcript` is an array of {text} snippets or a plain string.
 // "" means the video has no transcript: the count, the keywords and Gemini all go by this one reading.
 function transcriptText(item: unknown): string {
@@ -709,7 +720,8 @@ function transcriptText(item: unknown): string {
   const text = Array.isArray(snippets)
     ? snippets.map((s) => (s as { text?: unknown } | null)?.text).filter((t) => typeof t === "string").join(" ")
     : typeof snippets === "string" ? snippets : "";
-  return text.trim();
+  // Caption text can be encoded twice ("&amp;nbsp;"), so decode twice. Left in, "nbsp" or "quot" ranks as a topic.
+  return decodeEntities(decodeEntities(text)).trim();
 }
 
 // What one extractTopicsWithLLM run left undone, for the caller to put in the result's note. Passed in

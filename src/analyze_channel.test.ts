@@ -4358,3 +4358,54 @@ describe("extractTopicsWithLLM (items with no text)", () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 });
+
+describe("HTML entities in caption text", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  // The prompt Gemini receives for a one-video transcript.
+  async function promptFor(transcript: unknown): Promise<string> {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ theme: "t", entities: [], tags: ["x"] }) }] } }],
+      }),
+    });
+    vi.stubGlobal("fetch", mockFetch);
+    await extractTopicsWithLLM([{ videoDetails: { videoId: "vid001" }, transcript }], "test-key");
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body) as { contents: Array<{ parts: Array<{ text: string }> }> };
+    return body.contents[0].parts[0].text;
+  }
+
+  it("does not report entity names as topics, encoded once or twice", () => {
+    const text = "kernel.&amp;nbsp;&nbsp; &quot;scheduler&quot; &amp;quot;kernel&amp;quot;&nbsp;scheduler kernel";
+
+    expect(extractTopics([{ transcript: [{ text }] }])).toEqual(["kernel", "scheduler"]);
+  });
+
+  it("sends Gemini the decoded text", async () => {
+    const prompt = await promptFor([{ text: "we don&amp;#39;t fund R&amp;D &#x26; ops&nbsp;&gt; sales" }]);
+
+    expect(prompt).toContain("we don't fund R&D & ops > sales");
+  });
+
+  it("decodes a plain-string transcript too", async () => {
+    expect(await promptFor("Tom &amp; Jerry")).toContain("Tom & Jerry");
+  });
+
+  it("leaves an unknown or out-of-range entity as written", async () => {
+    const prompt = await promptFor("broken &#99999999; and &bogus; and AT&T");
+
+    expect(prompt).toContain("broken &#99999999; and &bogus; and AT&T");
+  });
+
+  it("treats a transcript of nothing but spacing entities as no transcript", async () => {
+    const mockFetch = vi.fn();
+    vi.stubGlobal("fetch", mockFetch);
+
+    await expect(extractTopicsWithLLM([{ transcript: "&nbsp; &amp;nbsp;" }], "test-key")).resolves.toEqual([]);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+});
