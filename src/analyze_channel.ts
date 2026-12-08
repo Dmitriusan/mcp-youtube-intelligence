@@ -703,10 +703,13 @@ function describeDailyQuota(body: string): string | undefined {
 }
 
 // The caption text of one Apify item: its `transcript` is an array of {text} snippets or a plain string.
+// "" means the video has no transcript: the count, the keywords and Gemini all go by this one reading.
 function transcriptText(item: unknown): string {
-  const snippets = (item as Record<string, unknown>)["transcript"];
-  if (Array.isArray(snippets)) return snippets.map((s: unknown) => (s as Record<string, string>)["text"] ?? "").join(" ");
-  return typeof snippets === "string" ? snippets : "";
+  const snippets = (item as { transcript?: unknown } | null | undefined)?.transcript;
+  const text = Array.isArray(snippets)
+    ? snippets.map((s) => (s as { text?: unknown } | null)?.text).filter((t) => typeof t === "string").join(" ")
+    : typeof snippets === "string" ? snippets : "";
+  return text.trim();
 }
 
 // What one extractTopicsWithLLM run left undone, for the caller to put in the result's note. Passed in
@@ -733,18 +736,18 @@ export async function extractTopicsWithLLM(
 
   const fillReport = () => {
     if (!report) return;
-    const withText = transcriptItems.filter((item) => transcriptText(item).trim()).length;
+    const withText = transcriptItems.filter((item) => transcriptText(item)).length;
     report.skipped = withText - results.length;
     report.lastError = lastRequestError ? summarizeFailure(lastRequestError, geminiApiKey) : undefined;
     report.stoppedEarly = stoppedEarly;
   };
 
   for (const item of transcriptItems) {
+    const rawText = transcriptText(item);
+    if (!rawText) continue;
+
     const videoDetails = (item as Record<string, unknown>)["videoDetails"] as Record<string, string> | undefined;
     const videoId = videoDetails?.["videoId"] ?? "unknown";
-
-    const rawText = transcriptText(item);
-    if (!rawText.trim()) continue;
 
     if (consecutiveOutages >= GEMINI_MAX_CONSECUTIVE_OUTAGES) {
       console.warn(
@@ -925,17 +928,7 @@ export function extractTopics(transcriptItems: unknown[], topN = 20): string[] {
   const freq: Record<string, number> = {};
 
   for (const item of transcriptItems) {
-    const record = item as Record<string, unknown>;
-    const snippets = record["transcript"];
-    let text = "";
-
-    if (Array.isArray(snippets)) {
-      text = snippets
-        .map((s: unknown) => (s as Record<string, string>)["text"] ?? "")
-        .join(" ");
-    } else if (typeof snippets === "string") {
-      text = snippets;
-    }
+    const text = transcriptText(item);
 
     // Split into maximal runs of letters, marks, digits and underscores, then keep only the runs
     // that are plain ASCII words. A `\b[a-z]{2,}\b` match treats every non-ASCII letter as a word
@@ -1011,16 +1004,9 @@ export async function analyzeChannel(
   // Step 4a: Word-frequency topics (always computed — fallback if LLM fails)
   const topics = extractTopics(transcriptItems);
 
-  // Count only items where the transcript field contains actual content.
-  // Apify returns one item per video even when captions are unavailable,
-  // so raw transcriptItems.length overstates how many videos were actually transcribed.
-  const transcriptsAvailable = transcriptItems.filter((item) => {
-    const record = item as Record<string, unknown>;
-    const snippets = record["transcript"];
-    if (Array.isArray(snippets)) return snippets.length > 0;
-    if (typeof snippets === "string") return snippets.trim().length > 0;
-    return false;
-  }).length;
+  // Count only items that carry caption text. Apify returns one item per video even when captions are
+  // unavailable, so raw transcriptItems.length overstates how many videos were actually transcribed.
+  const transcriptsAvailable = transcriptItems.filter((item) => transcriptText(item)).length;
 
   // Step 4b: LLM semantic extraction via Gemini (primary route)
   let topics_structured: TopicStructured[] = [];

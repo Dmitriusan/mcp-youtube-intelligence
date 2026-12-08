@@ -3270,6 +3270,34 @@ describe("analyzeChannel (no captions returned)", () => {
     expect(result.note).not.toContain("GEMINI_API_KEY");
   });
 
+  it("does not count snippets with only blank text as a transcript", async () => {
+    mockFetchWithDataset([
+      { videoDetails: { videoId: "vid001" }, transcript: [{ text: "" }, { text: "  " }] },
+      { videoDetails: { videoId: "vid002" }, transcript: [{ start: 0 }] },
+    ]);
+
+    const result = await runAnalyze();
+
+    expect(result.transcripts_available).toBe(0);
+    expect(result.note).toContain("none returned a transcript");
+  });
+
+  it("skips a null item or snippet in the dataset instead of failing the whole run", async () => {
+    delete process.env["GEMINI_API_KEY"];
+    vi.mocked(readFileSync).mockImplementation((() => {
+      throw new Error("no secrets file");
+    }) as unknown as typeof readFileSync);
+    mockFetchWithDataset([
+      null,
+      { videoDetails: { videoId: "vid002" }, transcript: [null, { text: "kubernetes cluster" }] },
+    ]);
+
+    const result = await runAnalyze();
+
+    expect(result.transcripts_available).toBe(1);
+    expect(result.topics).toEqual(["kubernetes", "cluster"]);
+  });
+
   it("handles an empty dataset from the scraper the same way", async () => {
     mockFetchWithDataset([]);
 
@@ -4314,5 +4342,19 @@ describe("extractTopicsWithLLM (a reply split across parts)", () => {
     vi.stubGlobal("fetch", replying([{ thought: true, text: "hmm" }]));
 
     await expect(extractTopicsWithLLM(video, "test-key")).rejects.toThrow("Gemini returned no content for video vid001");
+  });
+});
+
+describe("extractTopicsWithLLM (items with no text)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("passes over a null item without sending anything for it", async () => {
+    const mockFetch = vi.fn();
+    vi.stubGlobal("fetch", mockFetch);
+
+    await expect(extractTopicsWithLLM([null, { transcript: [null] }], "test-key")).resolves.toEqual([]);
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 });
