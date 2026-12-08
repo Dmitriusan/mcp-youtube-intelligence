@@ -4251,3 +4251,25 @@ describe("analyzeChannel (missing credentials)", () => {
     );
   });
 });
+
+describe("extractTopicsWithLLM (model)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  // Google shut gemini-2.5-flash down on 2026-12-01 and routes its requests to this successor.
+  it("asks gemini-3.5-flash-lite by name, not the shut-down gemini-2.5-flash", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ theme: "t", entities: [], tags: ["x"] }) }] } }],
+      }),
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    await extractTopicsWithLLM([{ videoDetails: { videoId: "vid001" }, transcript: "some words" }], "test-key");
+
+    expect(String(mockFetch.mock.calls[0][0])).toContain("/models/gemini-3.5-flash-lite:generateContent");
+  });
+});

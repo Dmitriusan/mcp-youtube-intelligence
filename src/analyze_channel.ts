@@ -4,7 +4,7 @@
  * Channel resolution: YouTube Data API v3 (forHandle / by channel ID)
  * Transcript fetch: Apify supreme_coder/youtube-transcript-scraper (vKlQCAJRI72MdyK1u)
  *   — same actor used by IrrationalCorp Scout/R&D signal pipeline
- * Topic extraction: Gemini 2.5 Flash semantic layer (primary); word-frequency fallback
+ * Topic extraction: Gemini semantic layer (GEMINI_MODEL, primary); word-frequency fallback
  * Persistence: topics_structured + topics written to disk as JSON artifact (ANALYZE_CHANNEL_OUTPUT_DIR)
  */
 
@@ -20,6 +20,9 @@ const APIFY_BASE = "https://api.apify.com/v2";
 export const TRANSCRIPT_ACTOR_ID = "vKlQCAJRI72MdyK1u";
 const YT_API_BASE = "https://www.googleapis.com/youtube/v3";
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
+// Google shut gemini-2.5-flash down on 2026-12-01 and routes its requests to this successor. Name the
+// successor itself: a routed old name lasts only as long as Google keeps the route.
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
 // Corp secrets path — MCP server runs on the same host as IrrationalCorp repo
 const CORP_SECRETS_DIR = "/media/development/irrationals/IrrationalCorp/secrets";
 
@@ -617,7 +620,7 @@ const TECH_TERMS = new Set([
 ]);
 
 // ---------------------------------------------------------------------------
-// LLM semantic extraction — Gemini 2.5 Flash (primary route per SC Night 141)
+// LLM semantic extraction — Gemini (primary route)
 // ---------------------------------------------------------------------------
 
 // Every field below is optional because Gemini omits them when it blocks or stops a
@@ -656,8 +659,8 @@ function parseGoogleError(body: string): { message: string; reason?: string } {
 }
 
 // A 429 for a per-day quota, as one short cause, or undefined for any other 429 (a per-minute limit, which
-// clears in seconds and is worth the retry). The free tier allows gemini-2.5-flash 20 requests a day, so a
-// 50-video run on a free key ends in these. Such a quota lifts at midnight Pacific, hours away: retrying the
+// clears in seconds and is worth the retry). A free-tier key has a per-day cap, which a few large runs can
+// use up. Such a quota lifts at midnight Pacific, hours away: retrying the
 // call or asking about the next video only spends requests on refusals. The raw message is ~450 characters of
 // links with the useful part ("Please retry in 1h44m30.83s.") last, where the note's length cap cut it off.
 // Real shape (2026-08-17): error.details[] holds a google.rpc.QuotaFailure whose violations carry
@@ -777,7 +780,7 @@ ${truncated}`;
     try {
       const askGemini = () =>
         fetchWithTimeout(
-          `${GEMINI_API_BASE}/gemini-2.5-flash:generateContent?key=${geminiApiKey}`,
+          `${GEMINI_API_BASE}/${GEMINI_MODEL}:generateContent?key=${geminiApiKey}`,
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -1010,7 +1013,7 @@ export async function analyzeChannel(
     return false;
   }).length;
 
-  // Step 4b: LLM semantic extraction via Gemini 2.5 Flash (primary route)
+  // Step 4b: LLM semantic extraction via Gemini (primary route)
   let topics_structured: TopicStructured[] = [];
   let geminiUsed = false;
   let geminiConfigured = false;
