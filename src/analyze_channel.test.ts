@@ -4273,3 +4273,46 @@ describe("extractTopicsWithLLM (model)", () => {
     expect(String(mockFetch.mock.calls[0][0])).toContain("/models/gemini-3.5-flash-lite:generateContent");
   });
 });
+
+describe("extractTopicsWithLLM (a reply split across parts)", () => {
+  const video = [{ videoDetails: { videoId: "vid001" }, transcript: "some words" }];
+  const replying = (parts: unknown[]) =>
+    vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts } }] }) });
+
+  beforeEach(() => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("reads all the parts as one reply, even when a word is cut between them", async () => {
+    vi.stubGlobal("fetch", replying([
+      { text: '{"theme":"Kuber' },
+      { text: 'netes basics","entities":["Helm"],' },
+      { text: '"tags":["devops"]}' },
+    ]));
+
+    const result = await extractTopicsWithLLM(video, "test-key");
+
+    expect(result).toEqual([{ video_id: "vid001", theme: "Kubernetes basics", entities: ["Helm"], tags: ["devops"] }]);
+  });
+
+  it("leaves a thought part out of the reply", async () => {
+    vi.stubGlobal("fetch", replying([
+      { thought: true, text: "The video is about databases, so" },
+      { text: '{"theme":"Databases","entities":[],"tags":["sql"]}' },
+    ]));
+
+    const result = await extractTopicsWithLLM(video, "test-key");
+
+    expect(result.map((r) => r.theme)).toEqual(["Databases"]);
+  });
+
+  it("calls a reply that holds only a thought empty, not unparseable", async () => {
+    vi.stubGlobal("fetch", replying([{ thought: true, text: "hmm" }]));
+
+    await expect(extractTopicsWithLLM(video, "test-key")).rejects.toThrow("Gemini returned no content for video vid001");
+  });
+});

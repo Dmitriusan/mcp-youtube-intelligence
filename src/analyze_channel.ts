@@ -627,7 +627,7 @@ const TECH_TERMS = new Set([
 // generation: a blocked prompt has no candidates at all (promptFeedback.blockReason
 // says why), and a stopped candidate has no content parts (finishReason says why).
 interface GeminiContent {
-  parts?: Array<{ text?: string }>;
+  parts?: Array<{ text?: string; thought?: boolean }>;
 }
 
 interface GeminiCandidate {
@@ -638,6 +638,15 @@ interface GeminiCandidate {
 interface GeminiResponse {
   candidates?: GeminiCandidate[];
   promptFeedback?: { blockReason?: string };
+}
+
+// The text of a reply. gemini-3.5-flash-lite can split one reply across several parts, even inside a word, so
+// they are fragments of one string and are joined with nothing between them. A `thought` part is the model's
+// reasoning, not the reply.
+function replyText(candidate: GeminiCandidate | undefined): string {
+  return (candidate?.content?.parts ?? [])
+    .map((part) => (part.thought ? "" : part.text ?? ""))
+    .join("");
 }
 
 // Google APIs report errors as {"error": {"code", "message", "status", "details": [{"reason"}]}}.
@@ -844,12 +853,12 @@ ${truncated}`;
 
       const body = await parseJsonResponse<GeminiResponse>(resp, "Gemini API");
       const candidate = body.candidates?.[0];
-      const text = candidate?.content?.parts?.[0]?.text;
+      const text = replyText(candidate);
       // Each of the four checks below counts toward the same "every attempted video
       // produced nothing usable" total-failure check after the loop as an HTTP-level
       // failure does: a Gemini that answers 200 with nothing parseable is as much an
       // outage as one that answers 5xx, and must not be reported as a clean success.
-      if (typeof text !== "string" || !text.trim()) {
+      if (!text.trim()) {
         // A blocked prompt or a stopped generation is still HTTP 200. This used to fall
         // through a "{}" default and be recorded as a successful, empty analysis.
         const why = body.promptFeedback?.blockReason ?? candidate?.finishReason;
